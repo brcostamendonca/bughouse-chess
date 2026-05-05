@@ -1,383 +1,73 @@
-// ==================== BUGHOUSE CHESS - SUPABASE REALTIME ====================
+// ==================== BUGHOUSE 2v2 - SINGLE BOARD ====================
+// Team White (2 players) vs Team Black (2 players)
+// Either teammate can move on their team's turn
 
 const SUPABASE_URL = 'https://jcohldbypytilxhtxxjq.supabase.co';
 const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Impjb2hsZGJ5cHl0aWx4aHR4eGpxIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc5OTk4NjksImV4cCI6MjA5MzU3NTg2OX0.sTqJAa9IQ1Wu7Fht_JiFJ3llaOCq22C3kFE3SFGM-dA';
 
-const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+const _sb = window.supabase || window.Supabase;
+const _createClient = _sb.createClient || _sb.default?.createClient;
+const sb = _createClient(SUPABASE_URL, SUPABASE_KEY, {
   realtime: { params: { eventsPerSecond: 20 } }
 });
 
-const PIECES_UNICODE = {
+const P = {
   wp: '\u2659', wn: '\u2658', wb: '\u2657', wr: '\u2656', wq: '\u2655', wk: '\u2654',
   bp: '\u265F', bn: '\u265E', bb: '\u265D', br: '\u265C', bq: '\u265B', bk: '\u265A'
 };
 
-const STARTING_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
 // ==================== STATE ====================
 let myId = crypto.randomUUID();
 let myName = '';
-let myInfo = null;
+let myTeam = null; // 'w' or 'b'
 let isHost = false;
 let roomCode = '';
 let channel = null;
-
-// Host-only authoritative game state
+let gameState = null;
 let hostState = null;
 
-// Client display state
-let gameState = null;
 let selectedSquare = null;
-let selectedReserve = null;
 let validMoves = [];
+let lastMove = null; // {from, to}
+let moveLog = []; // [{san, who}]
 
-// ==================== CONNECTION ====================
-const connStatus = document.getElementById('conn-status');
-connStatus.textContent = 'Connected!';
-connStatus.className = 'conn-status connected';
+// ==================== INIT ====================
+const connDot = document.getElementById('conn-dot');
+const connText = document.getElementById('conn-text');
+connDot.classList.add('ok');
+connText.textContent = 'Connected';
 document.getElementById('btn-create').disabled = false;
 document.getElementById('btn-join').disabled = false;
 
-// ==================== ROOM MANAGEMENT ====================
-function generateCode() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let code = '';
-  for (let i = 0; i < 5; i++) code += chars[Math.floor(Math.random() * chars.length)];
-  return code;
-}
-
-function getTeam(board, color) {
-  if (board === 0 && color === 'w') return 0;
-  if (board === 1 && color === 'b') return 0;
-  return 1;
+// ==================== HELPERS ====================
+function genCode() {
+  const c = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let r = '';
+  for (let i = 0; i < 5; i++) r += c[Math.floor(Math.random() * c.length)];
+  return r;
 }
 
 function assignSeat(players) {
-  const seats = [
-    { board: 0, color: 'w', team: 0 },
-    { board: 1, color: 'b', team: 0 },
-    { board: 0, color: 'b', team: 1 },
-    { board: 1, color: 'w', team: 1 }
+  const slots = [
+    { team: 'w', slot: 0 },
+    { team: 'b', slot: 0 },
+    { team: 'w', slot: 1 },
+    { team: 'b', slot: 1 }
   ];
-  const taken = players.map(p => `${p.board}-${p.color}`);
-  return seats.find(s => !taken.includes(`${s.board}-${s.color}`));
+  const taken = players.map(p => `${p.team}-${p.slot}`);
+  return slots.find(s => !taken.includes(`${s.team}-${s.slot}`));
 }
 
-function getCleanState(hs) {
+function cleanState(hs) {
   return {
     code: hs.code,
-    players: hs.players.map(p => ({ id: p.id, name: p.name, team: p.team, board: p.board, color: p.color })),
-    boards: hs.boards.map(c => c.fen()),
-    reserves: JSON.parse(JSON.stringify(hs.reserves)),
-    started: hs.started
+    players: hs.players.map(p => ({ id: p.id, name: p.name, team: p.team, slot: p.slot })),
+    fen: hs.chess.fen(),
+    started: hs.started,
+    moveLog: hs.moveLog || []
   };
-}
-
-// ==================== HOST LOGIC ====================
-function initHostState() {
-  hostState = {
-    code: roomCode,
-    players: [{ id: myId, name: myName, team: 0, board: 0, color: 'w' }],
-    boards: [new Chess(), new Chess()],
-    reserves: { 0: { p: 0, n: 0, b: 0, r: 0, q: 0 }, 1: { p: 0, n: 0, b: 0, r: 0, q: 0 } },
-    started: false
-  };
-}
-
-function hostBroadcastState() {
-  const state = getCleanState(hostState);
-  channel.send({ type: 'broadcast', event: 'state', payload: state });
-  // Also update local
-  gameState = state;
-  if (gameState.started) showGame();
-  else updateWaitingRoom(gameState);
-}
-
-function handleHostEvent(event, payload) {
-  if (!hostState) return;
-
-  if (event === 'join') {
-    if (hostState.started) return;
-    if (hostState.players.length >= 4) return;
-    if (hostState.players.find(p => p.id === payload.id)) return;
-    const seat = assignSeat(hostState.players);
-    if (!seat) return;
-    hostState.players.push({ id: payload.id, name: payload.name, ...seat });
-    hostBroadcastState();
-  }
-
-  else if (event === 'swap') {
-    const player = hostState.players.find(p => p.id === payload.id);
-    if (!player || hostState.started) return;
-    const occupant = hostState.players.find(p => p.board === payload.targetBoard && p.color === payload.targetColor);
-    if (occupant && occupant.id !== player.id) {
-      const old = { board: player.board, color: player.color, team: player.team };
-      player.board = payload.targetBoard;
-      player.color = payload.targetColor;
-      player.team = getTeam(payload.targetBoard, payload.targetColor);
-      occupant.board = old.board;
-      occupant.color = old.color;
-      occupant.team = old.team;
-    } else if (!occupant) {
-      player.board = payload.targetBoard;
-      player.color = payload.targetColor;
-      player.team = getTeam(payload.targetBoard, payload.targetColor);
-    }
-    hostBroadcastState();
-  }
-
-  else if (event === 'start') {
-    if (payload.id !== myId) return; // only host can start
-    if (hostState.players.length < 2) return;
-    hostState.started = true;
-    hostState.boards = [new Chess(), new Chess()];
-    hostState.reserves = { 0: { p: 0, n: 0, b: 0, r: 0, q: 0 }, 1: { p: 0, n: 0, b: 0, r: 0, q: 0 } };
-    hostBroadcastState();
-  }
-
-  else if (event === 'move') {
-    if (!hostState.started) return;
-    const player = hostState.players.find(p => p.id === payload.id);
-    if (!player) return;
-    const { board, from, to, promotion } = payload;
-    const chess = hostState.boards[board];
-    if (chess.turn() !== player.color || player.board !== board) return;
-    const move = chess.move({ from, to, promotion: promotion || 'q' });
-    if (!move) return;
-    if (move.captured) {
-      const team = getTeam(board, player.color);
-      hostState.reserves[team][move.captured]++;
-    }
-    hostBroadcastState();
-    if (chess.game_over()) {
-      let result = 'Draw!';
-      if (chess.in_checkmate()) {
-        const winColor = chess.turn() === 'w' ? 'b' : 'w';
-        result = `Team ${getTeam(board, winColor) + 1} wins by checkmate!`;
-      }
-      channel.send({ type: 'broadcast', event: 'gameover', payload: { result } });
-      showToast(result);
-    }
-  }
-
-  else if (event === 'drop') {
-    if (!hostState.started) return;
-    const player = hostState.players.find(p => p.id === payload.id);
-    if (!player) return;
-    const { board, piece, square } = payload;
-    const chess = hostState.boards[board];
-    if (chess.turn() !== player.color || player.board !== board) return;
-    const team = getTeam(board, player.color);
-    if (!hostState.reserves[team][piece] || hostState.reserves[team][piece] <= 0) return;
-    if (chess.get(square)) return;
-    const rank = square[1];
-    if (piece === 'p' && (rank === '1' || rank === '8')) return;
-    chess.put({ type: piece, color: player.color }, square);
-    const fen = chess.fen();
-    const parts = fen.split(' ');
-    parts[1] = parts[1] === 'w' ? 'b' : 'w';
-    parts[3] = '-';
-    chess.load(parts.join(' '));
-    hostState.reserves[team][piece]--;
-    hostBroadcastState();
-  }
-
-  else if (event === 'leave') {
-    hostState.players = hostState.players.filter(p => p.id !== payload.id);
-    hostBroadcastState();
-  }
-}
-
-// ==================== CHANNEL SETUP ====================
-function setupChannel(code, asHost) {
-  channel = supabase.channel('bughouse-' + code, {
-    config: { broadcast: { self: false } }
-  });
-
-  channel.on('broadcast', { event: 'state' }, ({ payload }) => {
-    gameState = payload;
-    // Update myInfo from state
-    if (myInfo) {
-      const me = gameState.players.find(p => p.id === myId);
-      if (me) {
-        myInfo.board = me.board;
-        myInfo.color = me.color;
-        myInfo.team = me.team;
-      }
-    }
-    if (gameState.started) showGame();
-    else updateWaitingRoom(gameState);
-  });
-
-  channel.on('broadcast', { event: 'gameover' }, ({ payload }) => {
-    showToast(payload.result);
-    document.getElementById('game-status').textContent = payload.result;
-    document.getElementById('game-status').style.color = 'var(--accent)';
-  });
-
-  // Host listens for all action events
-  if (asHost) {
-    ['join', 'swap', 'start', 'move', 'drop', 'leave'].forEach(evt => {
-      channel.on('broadcast', { event: evt }, ({ payload }) => {
-        handleHostEvent(evt, payload);
-      });
-    });
-  }
-
-  channel.subscribe((status) => {
-    console.log('Channel status:', status);
-    if (status === 'SUBSCRIBED') {
-      if (!asHost) {
-        // Client: send join request
-        channel.send({ type: 'broadcast', event: 'join', payload: { id: myId, name: myName } });
-        // Wait for state update to confirm join
-        setTimeout(() => {
-          if (!myInfo) showToast('Waiting for host...');
-        }, 3000);
-        setTimeout(() => {
-          if (!myInfo) showToast('Room may not exist or host left. Try again.');
-        }, 8000);
-      }
-    } else if (status === 'CHANNEL_ERROR') {
-      showToast('Connection error - try again');
-    }
-  });
-}
-
-// ==================== CREATE / JOIN ====================
-function createRoom() {
-  const name = document.getElementById('player-name').value.trim();
-  if (!name) return showToast('Enter your name');
-  myName = name;
-  isHost = true;
-  roomCode = generateCode();
-
-  initHostState();
-  myInfo = { id: myId, name, team: 0, board: 0, color: 'w' };
-  gameState = getCleanState(hostState);
-
-  setupChannel(roomCode, true);
-  showWaitingRoom();
-}
-
-function joinRoom() {
-  const name = document.getElementById('player-name').value.trim();
-  const code = document.getElementById('room-code').value.trim().toUpperCase();
-  if (!name) return showToast('Enter your name');
-  if (!code) return showToast('Enter room code');
-  myName = name;
-  roomCode = code;
-  isHost = false;
-
-  // We'll set myInfo when we receive state from host
-  myInfo = { id: myId, name };
-
-  const joinBtn = document.getElementById('btn-join');
-  joinBtn.disabled = true;
-  joinBtn.textContent = 'Joining...';
-
-  setupChannel(roomCode, false);
-
-  // Listen for first state that includes us
-  const checkJoined = setInterval(() => {
-    if (gameState && gameState.players.find(p => p.id === myId)) {
-      clearInterval(checkJoined);
-      const me = gameState.players.find(p => p.id === myId);
-      myInfo = { ...myInfo, board: me.board, color: me.color, team: me.team };
-      joinBtn.disabled = false;
-      joinBtn.textContent = 'Join Room';
-      showWaitingRoom();
-    }
-  }, 300);
-
-  setTimeout(() => {
-    clearInterval(checkJoined);
-    if (!gameState || !gameState.players.find(p => p.id === myId)) {
-      joinBtn.disabled = false;
-      joinBtn.textContent = 'Join Room';
-    }
-  }, 10000);
-}
-
-function startGame() {
-  if (!isHost) return;
-  if (hostState.players.length < 2) return showToast('Need at least 2 players');
-  handleHostEvent('start', { id: myId });
-}
-
-// ==================== SEND ACTIONS ====================
-function sendAction(event, payload) {
-  payload.id = myId;
-  if (isHost) {
-    handleHostEvent(event, payload);
-  } else {
-    channel.send({ type: 'broadcast', event, payload });
-  }
-}
-
-// ==================== UI ====================
-function showWaitingRoom() {
-  document.getElementById('lobby').classList.add('hidden');
-  document.getElementById('waiting-room').classList.remove('hidden');
-  document.getElementById('display-code').textContent = roomCode;
-  if (gameState) updateWaitingRoom(gameState);
-}
-
-function updateWaitingRoom(state) {
-  const seats = [
-    { board: 0, color: 'w', team: 0, label: 'Board 1 - White' },
-    { board: 1, color: 'b', team: 0, label: 'Board 2 - Black' },
-    { board: 0, color: 'b', team: 1, label: 'Board 1 - Black' },
-    { board: 1, color: 'w', team: 1, label: 'Board 2 - White' }
-  ];
-
-  const team0 = document.getElementById('team-0-seats');
-  const team1 = document.getElementById('team-1-seats');
-  team0.innerHTML = '';
-  team1.innerHTML = '';
-
-  seats.forEach(seat => {
-    const player = state.players.find(p => p.board === seat.board && p.color === seat.color);
-    const div = document.createElement('div');
-    div.className = `seat ${player ? 'filled' : 'empty'}`;
-
-    const label = document.createElement('span');
-    label.textContent = player ? `${player.name} (${seat.label})` : `${seat.label} - waiting...`;
-    div.appendChild(label);
-
-    const isMe = myInfo && myInfo.board === seat.board && myInfo.color === seat.color;
-    if (isMe) {
-      div.classList.add('my-seat');
-    } else {
-      const btn = document.createElement('button');
-      btn.className = 'btn-swap';
-      btn.textContent = player ? 'Swap' : 'Take seat';
-      btn.addEventListener('click', () => {
-        sendAction('swap', { targetBoard: seat.board, targetColor: seat.color });
-      });
-      div.appendChild(btn);
-    }
-
-    if (seat.team === 0) team0.appendChild(div);
-    else team1.appendChild(div);
-  });
-
-  document.getElementById('btn-start').style.display = isHost ? '' : 'none';
-}
-
-function showGame() {
-  document.getElementById('waiting-room').classList.add('hidden');
-  document.getElementById('game').classList.remove('hidden');
-  document.getElementById('game-room-code').textContent = roomCode;
-  renderGame();
-}
-
-function renderGame() {
-  renderBoard(0);
-  renderBoard(1);
-  renderReserves();
-  updatePlayerTags();
-  updateStatus();
 }
 
 function parseFEN(fen) {
@@ -385,200 +75,415 @@ function parseFEN(fen) {
   const board = [];
   for (let r = 0; r < 8; r++) {
     board[r] = [];
-    for (let c = 0; c < rows[r].length; c++) {
-      const ch = rows[r][c];
+    for (const ch of rows[r]) {
       if (ch >= '1' && ch <= '8') {
         for (let i = 0; i < parseInt(ch); i++) board[r].push(null);
       } else {
-        const color = ch === ch.toUpperCase() ? 'w' : 'b';
-        const type = ch.toLowerCase();
-        board[r].push({ color, type });
+        board[r].push({ color: ch === ch.toUpperCase() ? 'w' : 'b', type: ch.toLowerCase() });
       }
     }
   }
   return board;
 }
 
-function getTurn(fen) { return fen.split(' ')[1]; }
+function turn(fen) { return fen.split(' ')[1]; }
 
-function renderBoard(boardIdx) {
-  const container = document.getElementById(`board-${boardIdx}`);
+// ==================== HOST LOGIC ====================
+function initHost() {
+  hostState = {
+    code: roomCode,
+    players: [{ id: myId, name: myName, team: 'w', slot: 0 }],
+    chess: new Chess(),
+    started: false,
+    moveLog: []
+  };
+}
+
+function hostBroadcast() {
+  const st = cleanState(hostState);
+  channel.send({ type: 'broadcast', event: 'state', payload: st });
+  gameState = st;
+  moveLog = st.moveLog;
+  if (gameState.started) showGame(); else updateWaiting(gameState);
+}
+
+function onHostEvent(evt, pl) {
+  if (!hostState) return;
+  const hs = hostState;
+
+  if (evt === 'join') {
+    if (hs.started || hs.players.length >= 4 || hs.players.find(p => p.id === pl.id)) return;
+    const seat = assignSeat(hs.players);
+    if (!seat) return;
+    hs.players.push({ id: pl.id, name: pl.name, ...seat });
+    hostBroadcast();
+  }
+
+  else if (evt === 'swap') {
+    if (hs.started) return;
+    const player = hs.players.find(p => p.id === pl.id);
+    if (!player) return;
+    const occ = hs.players.find(p => p.team === pl.targetTeam && p.slot === pl.targetSlot);
+    if (occ && occ.id !== player.id) {
+      const old = { team: player.team, slot: player.slot };
+      player.team = occ.team; player.slot = occ.slot;
+      occ.team = old.team; occ.slot = old.slot;
+    } else if (!occ) {
+      player.team = pl.targetTeam; player.slot = pl.targetSlot;
+    }
+    hostBroadcast();
+  }
+
+  else if (evt === 'start') {
+    if (pl.id !== myId || hs.players.length < 2) return;
+    hs.started = true;
+    hs.chess = new Chess();
+    hs.moveLog = [];
+    hostBroadcast();
+  }
+
+  else if (evt === 'move') {
+    if (!hs.started) return;
+    const player = hs.players.find(p => p.id === pl.id);
+    if (!player) return;
+    const t = hs.chess.turn();
+    if (player.team !== t) return; // not your team's turn
+    const move = hs.chess.move({ from: pl.from, to: pl.to, promotion: pl.promotion || 'q' });
+    if (!move) return;
+    hs.moveLog.push({ san: move.san, who: player.name });
+    hostBroadcast();
+    if (hs.chess.game_over()) {
+      let result = 'Draw!';
+      if (hs.chess.in_checkmate()) {
+        const winner = hs.chess.turn() === 'w' ? 'Black' : 'White';
+        result = `${winner} team wins!`;
+      } else if (hs.chess.in_stalemate()) {
+        result = 'Stalemate!';
+      }
+      channel.send({ type: 'broadcast', event: 'gameover', payload: { result } });
+      showToast(result);
+    }
+  }
+
+  else if (evt === 'leave') {
+    hs.players = hs.players.filter(p => p.id !== pl.id);
+    hostBroadcast();
+  }
+}
+
+// ==================== CHANNEL ====================
+function setupChannel(code, asHost) {
+  channel = sb.channel('bughouse-' + code, { config: { broadcast: { self: false } } });
+
+  channel.on('broadcast', { event: 'state' }, ({ payload }) => {
+    gameState = payload;
+    moveLog = payload.moveLog || [];
+    const me = gameState.players.find(p => p.id === myId);
+    if (me) myTeam = me.team;
+    if (gameState.started) showGame(); else updateWaiting(gameState);
+  });
+
+  channel.on('broadcast', { event: 'gameover' }, ({ payload }) => {
+    showToast(payload.result);
+    const el = document.getElementById('game-status');
+    el.textContent = payload.result;
+    el.style.color = 'var(--gold)';
+  });
+
+  if (asHost) {
+    ['join', 'swap', 'start', 'move', 'leave'].forEach(e => {
+      channel.on('broadcast', { event: e }, ({ payload }) => onHostEvent(e, payload));
+    });
+  }
+
+  channel.subscribe((status) => {
+    if (status === 'SUBSCRIBED' && !asHost) {
+      channel.send({ type: 'broadcast', event: 'join', payload: { id: myId, name: myName } });
+    }
+  });
+}
+
+function send(event, payload) {
+  payload.id = myId;
+  if (isHost) onHostEvent(event, payload);
+  else channel.send({ type: 'broadcast', event, payload });
+}
+
+// ==================== LOBBY ====================
+document.getElementById('btn-create').addEventListener('click', () => {
+  const n = document.getElementById('player-name').value.trim();
+  if (!n) return showToast('Enter your name');
+  myName = n; isHost = true; roomCode = genCode(); myTeam = 'w';
+  initHost();
+  gameState = cleanState(hostState);
+  setupChannel(roomCode, true);
+  showWaiting();
+});
+
+document.getElementById('btn-join').addEventListener('click', () => {
+  const n = document.getElementById('player-name').value.trim();
+  const c = document.getElementById('room-code').value.trim().toUpperCase();
+  if (!n) return showToast('Enter your name');
+  if (!c) return showToast('Enter room code');
+  myName = n; roomCode = c; isHost = false;
+
+  const btn = document.getElementById('btn-join');
+  btn.disabled = true; btn.textContent = 'Joining...';
+  setupChannel(roomCode, false);
+
+  const check = setInterval(() => {
+    if (gameState && gameState.players.find(p => p.id === myId)) {
+      clearInterval(check);
+      btn.disabled = false; btn.textContent = 'Join Room';
+      showWaiting();
+    }
+  }, 300);
+
+  setTimeout(() => {
+    clearInterval(check);
+    if (!gameState || !gameState.players.find(p => p.id === myId)) {
+      btn.disabled = false; btn.textContent = 'Join Room';
+      showToast('Could not join - check code or ask host to recreate');
+    }
+  }, 10000);
+});
+
+document.getElementById('btn-start').addEventListener('click', () => {
+  if (!isHost) return;
+  if (hostState.players.length < 2) return showToast('Need at least 2 players');
+  onHostEvent('start', { id: myId });
+});
+
+document.getElementById('player-name').addEventListener('keypress', e => {
+  if (e.key === 'Enter') document.getElementById('btn-create').click();
+});
+document.getElementById('room-code').addEventListener('keypress', e => {
+  if (e.key === 'Enter') document.getElementById('btn-join').click();
+});
+
+// ==================== WAITING ROOM ====================
+function showWaiting() {
+  document.getElementById('lobby').classList.add('hidden');
+  document.getElementById('waiting-room').classList.remove('hidden');
+  document.getElementById('display-code').textContent = roomCode;
+  if (gameState) updateWaiting(gameState);
+}
+
+function updateWaiting(state) {
+  const slots = [
+    { team: 'w', slot: 0, label: 'Player 1' },
+    { team: 'w', slot: 1, label: 'Player 2' },
+    { team: 'b', slot: 0, label: 'Player 1' },
+    { team: 'b', slot: 1, label: 'Player 2' }
+  ];
+
+  const wDiv = document.getElementById('team-white-seats');
+  const bDiv = document.getElementById('team-black-seats');
+  wDiv.innerHTML = ''; bDiv.innerHTML = '';
+
+  slots.forEach(s => {
+    const player = state.players.find(p => p.team === s.team && p.slot === s.slot);
+    const div = document.createElement('div');
+    const isMe = player && player.id === myId;
+    div.className = `seat ${player ? 'filled' : 'empty'} ${isMe ? 'my-seat' : ''}`;
+
+    const lbl = document.createElement('span');
+    lbl.textContent = player ? player.name : s.label + ' (open)';
+    div.appendChild(lbl);
+
+    if (!isMe) {
+      const btn = document.createElement('button');
+      btn.className = 'btn-swap';
+      btn.textContent = player ? 'Swap' : 'Join';
+      btn.addEventListener('click', () => send('swap', { targetTeam: s.team, targetSlot: s.slot }));
+      div.appendChild(btn);
+    }
+
+    (s.team === 'w' ? wDiv : bDiv).appendChild(div);
+  });
+
+  document.getElementById('btn-start').style.display = isHost ? '' : 'none';
+}
+
+// ==================== GAME ====================
+function showGame() {
+  document.getElementById('waiting-room').classList.add('hidden');
+  document.getElementById('game').classList.remove('hidden');
+  document.getElementById('game-room-code').textContent = roomCode;
+  render();
+}
+
+function render() {
+  renderBoard();
+  renderBars();
+  renderMoves();
+  renderStatus();
+}
+
+function renderBoard() {
+  const container = document.getElementById('board');
   container.innerHTML = '';
-  const fen = gameState.boards[boardIdx];
+  const fen = gameState.fen;
   const board = parseFEN(fen);
-  const flip = myInfo && myInfo.board === boardIdx && myInfo.color === 'b';
+  const flip = myTeam === 'b';
 
   for (let r = 0; r < 8; r++) {
     for (let c = 0; c < 8; c++) {
       const row = flip ? 7 - r : r;
       const col = flip ? 7 - c : c;
-      const sq = document.createElement('div');
       const file = String.fromCharCode(97 + col);
       const rank = 8 - row;
-      const squareName = file + rank;
+      const sq = file + rank;
       const isLight = (row + col) % 2 === 0;
 
-      sq.className = `square ${isLight ? 'light' : 'dark'}`;
+      const el = document.createElement('div');
+      el.className = `square ${isLight ? 'light' : 'dark'}`;
 
-      if (selectedSquare && selectedSquare.board === boardIdx && selectedSquare.square === squareName)
-        sq.classList.add('selected');
+      if (selectedSquare === sq) el.classList.add('selected');
+      if (lastMove && lastMove.from === sq) el.classList.add('last-from');
+      if (lastMove && lastMove.to === sq) el.classList.add('last-to');
 
-      if (validMoves.includes(squareName)) {
-        sq.classList.add(board[row][col] ? 'valid-capture' : 'valid-move');
-      }
-
-      if (selectedReserve && myInfo && myInfo.board === boardIdx && !board[row][col]) {
-        const rk = squareName[1];
-        if (!(selectedReserve.piece === 'p' && (rk === '1' || rk === '8')))
-          sq.classList.add('valid-move');
+      if (validMoves.includes(sq)) {
+        el.classList.add(board[row][col] ? 'valid-capture' : 'valid-move');
       }
 
       const piece = board[row][col];
-      if (piece) sq.textContent = PIECES_UNICODE[piece.color + piece.type];
+      if (piece) el.textContent = P[piece.color + piece.type];
 
-      sq.addEventListener('click', () => onSquareClick(boardIdx, squareName, piece));
-      container.appendChild(sq);
+      el.addEventListener('click', () => onSquareClick(sq, piece, fen));
+      container.appendChild(el);
     }
   }
 }
 
-function onSquareClick(boardIdx, square, piece) {
-  if (selectedReserve) {
-    if (piece) return showToast('Square is occupied');
-    if (myInfo.board !== boardIdx) return showToast('Not your board');
-    sendAction('drop', { board: boardIdx, piece: selectedReserve.piece, square });
-    selectedReserve = null; selectedSquare = null; validMoves = [];
-    renderGame();
-    return;
-  }
+function onSquareClick(sq, piece, fen) {
+  const t = turn(fen);
 
-  if (selectedSquare && selectedSquare.board === boardIdx) {
-    if (selectedSquare.square === square) {
-      selectedSquare = null; validMoves = [];
-      renderGame();
-      return;
+  // Try to move to selected target
+  if (selectedSquare) {
+    if (selectedSquare === sq) {
+      selectedSquare = null; validMoves = []; render(); return;
     }
-    if (validMoves.includes(square)) {
-      let promotion;
-      const fen = gameState.boards[boardIdx];
+    if (validMoves.includes(sq)) {
+      let promo;
+      const chess = new Chess(fen);
+      const fromFile = selectedSquare.charCodeAt(0) - 97;
+      const fromRow = 8 - parseInt(selectedSquare[1]);
       const brd = parseFEN(fen);
-      const fromFile = selectedSquare.square.charCodeAt(0) - 97;
-      const fromRow = 8 - parseInt(selectedSquare.square[1]);
       const p = brd[fromRow][fromFile];
-      const toRank = square[1];
+      const toRank = sq[1];
       if (p && p.type === 'p' && (toRank === '8' || toRank === '1'))
-        promotion = prompt('Promote to (q/r/b/n):', 'q') || 'q';
-      sendAction('move', { board: boardIdx, from: selectedSquare.square, to: square, promotion });
+        promo = prompt('Promote to (q/r/b/n):', 'q') || 'q';
+
+      lastMove = { from: selectedSquare, to: sq };
+      send('move', { from: selectedSquare, to: sq, promotion: promo });
       selectedSquare = null; validMoves = [];
-      renderGame();
+      render();
       return;
     }
   }
 
-  if (piece && myInfo && myInfo.board === boardIdx && piece.color === myInfo.color) {
-    if (getTurn(gameState.boards[boardIdx]) !== myInfo.color) return showToast('Not your turn');
-    selectedSquare = { board: boardIdx, square };
-    selectedReserve = null;
-    validMoves = getValidMoves(boardIdx, square);
-    renderGame();
+  // Select own team's piece
+  if (piece && piece.color === myTeam && t === myTeam) {
+    selectedSquare = sq;
+    const chess = new Chess(fen);
+    validMoves = chess.moves({ square: sq, verbose: true }).map(m => m.to);
+    render();
   } else {
     selectedSquare = null; validMoves = [];
-    renderGame();
+    render();
   }
 }
 
-function getValidMoves(boardIdx, fromSquare) {
-  const chess = new Chess(gameState.boards[boardIdx]);
-  return chess.moves({ square: fromSquare, verbose: true }).map(m => m.to);
+function renderBars() {
+  const t = turn(gameState.fen);
+  const flip = myTeam === 'b';
+
+  // Top bar = opponent, Bottom bar = my team
+  const topTeam = flip ? 'w' : 'b';
+  const botTeam = flip ? 'b' : 'w';
+
+  renderBar('bar-top', topTeam, t);
+  renderBar('bar-bottom', botTeam, t);
 }
 
-function renderReserves() {
-  renderReserveRow('reserves-team0-board0', 0, 'w');
-  renderReserveRow('reserves-team1-board0', 1, 'b');
-  renderReserveRow('reserves-team0-board1', 0, 'b');
-  renderReserveRow('reserves-team1-board1', 1, 'w');
-}
+function renderBar(id, team, currentTurn) {
+  const bar = document.getElementById(id);
+  const players = gameState.players.filter(p => p.team === team);
+  const isActive = currentTurn === team;
+  const teamLabel = team === 'w' ? 'White' : 'Black';
 
-function renderReserveRow(elementId, team, displayColor) {
-  const container = document.getElementById(elementId);
-  container.innerHTML = '';
-  const reserves = gameState.reserves[team];
-  const isMyReserve = myInfo && myInfo.team === team;
-
-  ['q', 'r', 'b', 'n', 'p'].forEach(piece => {
-    if (reserves[piece] <= 0) return;
-    for (let i = 0; i < reserves[piece]; i++) {
-      const div = document.createElement('div');
-      div.className = 'reserve-piece';
-      if (selectedReserve && selectedReserve.team === team && selectedReserve.piece === piece)
-        div.classList.add('selected');
-      div.textContent = PIECES_UNICODE[displayColor + piece];
-      if (isMyReserve) {
-        div.addEventListener('click', () => {
-          if (getTurn(gameState.boards[myInfo.board]) !== myInfo.color) return showToast('Not your turn');
-          selectedReserve = selectedReserve?.piece === piece ? null : { team, piece };
-          selectedSquare = null; validMoves = [];
-          renderGame();
-        });
-      }
-      container.appendChild(div);
-    }
+  const namesDiv = document.createElement('div');
+  namesDiv.className = 'names';
+  players.forEach(p => {
+    const tag = document.createElement('span');
+    tag.className = `player-name-tag ${isActive ? 'active' : ''}`;
+    tag.textContent = p.name;
+    namesDiv.appendChild(tag);
   });
+  if (!players.length) {
+    const tag = document.createElement('span');
+    tag.className = 'player-name-tag';
+    tag.textContent = `${teamLabel} (no players)`;
+    namesDiv.appendChild(tag);
+  }
 
-  if (!container.children.length)
-    container.innerHTML = '<span style="color:var(--text-dim);font-size:0.8rem;padding:4px;">No reserves</span>';
+  const indicator = document.createElement('span');
+  indicator.className = `turn-indicator ${isActive ? '' : 'waiting'}`;
+  indicator.textContent = isActive ? 'PLAYING' : 'WAITING';
+
+  bar.innerHTML = '';
+  bar.appendChild(namesDiv);
+  bar.appendChild(indicator);
 }
 
-function updatePlayerTags() {
-  for (let b = 0; b < 2; b++) {
-    for (const c of ['white', 'black']) {
-      const el = document.getElementById(`board${b}-${c}`);
-      const color = c === 'white' ? 'w' : 'b';
-      const player = gameState.players.find(p => p.board === b && p.color === color);
-      const turn = getTurn(gameState.boards[b]);
-      el.textContent = player ? player.name : '(waiting)';
-      el.className = 'player-tag';
-      if (player && turn === color) el.classList.add('active');
+function renderMoves() {
+  const container = document.getElementById('move-list');
+  container.innerHTML = '';
+  for (let i = 0; i < moveLog.length; i += 2) {
+    const num = Math.floor(i / 2) + 1;
+    const numEl = document.createElement('span');
+    numEl.className = 'move-num';
+    numEl.textContent = num + '.';
+    container.appendChild(numEl);
+
+    for (let j = 0; j < 2; j++) {
+      const idx = i + j;
+      const entry = document.createElement('span');
+      entry.className = 'move-entry';
+      if (idx < moveLog.length) {
+        entry.textContent = moveLog[idx].san;
+        const who = document.createElement('span');
+        who.className = 'who';
+        who.textContent = moveLog[idx].who;
+        entry.appendChild(who);
+      }
+      container.appendChild(entry);
     }
   }
+  container.scrollTop = container.scrollHeight;
 }
 
-function updateStatus() {
+function renderStatus() {
   const el = document.getElementById('game-status');
-  if (!myInfo || !myInfo.board === undefined) return;
-  const turn = getTurn(gameState.boards[myInfo.board]);
-  if (turn === myInfo.color) {
-    el.textContent = 'Your turn!';
-    el.style.color = 'var(--accent)';
+  const t = turn(gameState.fen);
+  if (t === myTeam) {
+    el.textContent = 'Your turn';
+    el.style.color = 'var(--gold)';
   } else {
-    el.textContent = 'Waiting for opponent...';
+    el.textContent = 'Opponent\'s turn';
     el.style.color = 'var(--text-dim)';
   }
 }
 
 function showToast(msg) {
-  const toast = document.getElementById('toast');
-  toast.textContent = msg;
-  toast.classList.remove('hidden');
-  clearTimeout(toast._timeout);
-  toast._timeout = setTimeout(() => toast.classList.add('hidden'), 3000);
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(t._t);
+  t._t = setTimeout(() => t.classList.add('hidden'), 3500);
 }
 
-// ==================== EVENT LISTENERS ====================
-document.getElementById('btn-create').addEventListener('click', createRoom);
-document.getElementById('btn-join').addEventListener('click', joinRoom);
-document.getElementById('btn-start').addEventListener('click', startGame);
-document.getElementById('player-name').addEventListener('keypress', (e) => {
-  if (e.key === 'Enter') document.getElementById('btn-create').click();
-});
-document.getElementById('room-code').addEventListener('keypress', (e) => {
-  if (e.key === 'Enter') document.getElementById('btn-join').click();
-});
-
-// Cleanup on close
 window.addEventListener('beforeunload', () => {
-  if (channel) {
-    sendAction('leave', {});
-    channel.unsubscribe();
-  }
+  if (channel) { send('leave', {}); channel.unsubscribe(); }
 });
