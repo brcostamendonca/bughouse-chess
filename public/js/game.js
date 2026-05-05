@@ -1,98 +1,300 @@
-const socket = io();
+// ==================== BUGHOUSE CHESS - P2P ====================
+// Uses PeerJS for peer-to-peer multiplayer (no server needed)
+// One player is the "host" who manages game state
 
-// Piece unicode map
-const PIECES = {
+const PIECES_UNICODE = {
   wp: '\u2659', wn: '\u2658', wb: '\u2657', wr: '\u2656', wq: '\u2655', wk: '\u2654',
   bp: '\u265F', bn: '\u265E', bb: '\u265D', br: '\u265C', bq: '\u265B', bk: '\u265A'
 };
 
-const PIECE_NAMES = { p: 'Pawn', n: 'Knight', b: 'Bishop', r: 'Rook', q: 'Queen', k: 'King' };
+const STARTING_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
-let myInfo = null;
-let gameState = null;
+// ==================== STATE ====================
+let peer = null;
+let connections = []; // host keeps all connections
+let hostConn = null;  // client keeps connection to host
+let isHost = false;
+let roomCode = '';
+let myName = '';
+let myInfo = null; // {name, team, board, color}
+
+let gameState = {
+  players: [],
+  boards: [STARTING_FEN, STARTING_FEN],
+  reserves: { 0: { p: 0, n: 0, b: 0, r: 0, q: 0 }, 1: { p: 0, n: 0, b: 0, r: 0, q: 0 } },
+  started: false
+};
+
 let selectedSquare = null;
 let selectedReserve = null;
 let validMoves = [];
-// Simple client-side chess state for move validation hints
-let clientBoards = [null, null];
 
-// DOM
-const lobby = document.getElementById('lobby');
-const waitingRoom = document.getElementById('waiting-room');
-const gameDiv = document.getElementById('game');
+// ==================== PEER SETUP ====================
+function createPeer(id) {
+  return new Promise((resolve, reject) => {
+    const p = new Peer(id, { debug: 0 });
+    p.on('open', () => resolve(p));
+    p.on('error', (err) => {
+      if (err.type === 'unavailable-id') reject(new Error('Room code already in use'));
+      else reject(err);
+    });
+  });
+}
 
-// Lobby events
-document.getElementById('btn-create').addEventListener('click', () => {
+// ==================== HOST LOGIC ====================
+async function createRoom() {
   const name = document.getElementById('player-name').value.trim();
   if (!name) return showToast('Enter your name');
-  socket.emit('create-room', name);
-});
+  myName = name;
 
-document.getElementById('btn-join').addEventListener('click', () => {
+  roomCode = generateCode();
+  try {
+    peer = await createPeer('bughouse-' + roomCode);
+  } catch (e) {
+    return showToast(e.message);
+  }
+
+  isHost = true;
+  myInfo = { name, team: 0, board: 0, color: 'w' };
+  gameState.players = [myInfo];
+
+  peer.on('connection', (conn) => {
+    conn.on('open', () => {
+      connections.push(conn);
+      conn.on('data', (data) => handleHostMessage(conn, data));
+      conn.on('close', () => {
+        connections = connections.filter(c => c !== conn);
+        gameState.players = gameState.players.filter(p => p._connId !== conn.peer);
+        broadcastState();
+      });
+    });
+  });
+
+  showWaitingRoom();
+}
+
+function handleHostMessage(conn, msg) {
+  if (msg.type === 'join') {
+    if (gameState.players.length >= 4) {
+      conn.send({ type: 'error', msg: 'Room is full' });
+      return;
+    }
+    if (gameState.started) {
+      conn.send({ type: 'error', msg: 'Game already started' });
+      return;
+    }
+    const seat = assignSeat();
+    if (!seat) {
+      conn.send({ type: 'error', msg: 'No seats available' });
+      return;
+    }
+    const playerInfo = { name: msg.name, ...seat, _connId: conn.peer };
+    gameState.players.push(playerInfo);
+    conn.send({ type: 'joined', info: { name: msg.name, ...seat }, state: getCleanState() });
+    broadcastState();
+  } else if (msg.type === 'move') {
+    handleMove(msg, conn);
+  } else if (msg.type === 'drop') {
+    handleDrop(msg, conn);
+  }
+}
+
+function assignSeat() {
+  const seats = [
+    { board: 0, color: 'w', team: 0 },
+    { board: 1, color: 'b', team: 0 },
+    { board: 0, color: 'b', team: 1 },
+    { board: 1, color: 'w', team: 1 }
+  ];
+  const taken = gameState.players.map(p => `${p.board}-${p.color}`);
+  return seats.find(s => !taken.includes(`${s.board}-${s.color}`));
+}
+
+function getTeam(board, color) {
+  if (board === 0 && color === 'w') return 0;
+  if (board === 1 && color === 'b') return 0;
+  return 1;
+}
+
+function handleMove(msg, conn) {
+  const { board, from, to, promotion } = msg;
+  const chess = new Chess(gameState.boards[board]);
+
+  // Verify it's the correct player's turn
+  const player = findPlayerByConn(conn);
+  if (!player || player.board !== board || chess.turn() !== player.color) return;
+
+  const move = chess.move({ from, to, promotion: promotion || 'q' });
+  if (!move) {
+    conn.send({ type: 'error', msg: 'Invalid move' });
+    return;
+  }
+
+  if (move.captured) {
+    const team = getTeam(board, player.color);
+    const piece = move.captured;
+    gameState.reserves[team][piece]++;
+  }
+
+  gameState.boards[board] = chess.fen();
+  broadcastState();
+
+  if (chess.game_over()) {
+    let result = 'Draw!';
+    if (chess.in_checkmate()) {
+      const winningColor = chess.turn() === 'w' ? 'b' : 'w';
+      const winningTeam = getTeam(board, winningColor);
+      result = `Team ${winningTeam + 1} wins by checkmate!`;
+    }
+    broadcast({ type: 'game-over', result });
+  }
+}
+
+function handleDrop(msg, conn) {
+  const { board, piece, square } = msg;
+  const chess = new Chess(gameState.boards[board]);
+
+  const player = findPlayerByConn(conn);
+  if (!player || player.board !== board || chess.turn() !== player.color) return;
+
+  const team = getTeam(board, player.color);
+  if (!gameState.reserves[team][piece] || gameState.reserves[team][piece] <= 0) {
+    conn.send({ type: 'error', msg: 'No such piece in reserve' });
+    return;
+  }
+
+  if (chess.get(square)) {
+    conn.send({ type: 'error', msg: 'Square occupied' });
+    return;
+  }
+
+  const rank = square[1];
+  if (piece === 'p' && (rank === '1' || rank === '8')) {
+    conn.send({ type: 'error', msg: 'Cannot drop pawn on first/last rank' });
+    return;
+  }
+
+  chess.put({ type: piece, color: player.color }, square);
+  const fen = chess.fen();
+  const parts = fen.split(' ');
+  parts[1] = parts[1] === 'w' ? 'b' : 'w';
+  parts[3] = '-';
+  gameState.boards[board] = parts.join(' ');
+  gameState.reserves[team][piece]--;
+  broadcastState();
+}
+
+function findPlayerByConn(conn) {
+  if (conn === 'host') return myInfo;
+  return gameState.players.find(p => p._connId === conn.peer);
+}
+
+function broadcastState() {
+  const state = getCleanState();
+  connections.forEach(c => c.send({ type: 'state', state }));
+  // Update local display
+  updateLocalState(state);
+}
+
+function broadcast(msg) {
+  connections.forEach(c => c.send(msg));
+  if (msg.type === 'game-over') showToast(msg.result);
+}
+
+function getCleanState() {
+  return {
+    players: gameState.players.map(p => ({ name: p.name, team: p.team, board: p.board, color: p.color })),
+    boards: [...gameState.boards],
+    reserves: JSON.parse(JSON.stringify(gameState.reserves)),
+    started: gameState.started
+  };
+}
+
+// ==================== CLIENT LOGIC ====================
+async function joinRoom() {
   const name = document.getElementById('player-name').value.trim();
-  const code = document.getElementById('room-code').value.trim();
+  const code = document.getElementById('room-code').value.trim().toUpperCase();
   if (!name) return showToast('Enter your name');
   if (!code) return showToast('Enter room code');
-  socket.emit('join-room', { code, name });
-});
+  myName = name;
+  roomCode = code;
 
-document.getElementById('btn-start').addEventListener('click', () => {
-  socket.emit('start-game');
-});
+  try {
+    peer = await createPeer('bughouse-' + code + '-' + Math.random().toString(36).substr(2, 4));
+  } catch (e) {
+    return showToast('Connection error');
+  }
 
-// Socket events
-socket.on('room-created', ({ code, state }) => {
-  myInfo = { name: document.getElementById('player-name').value.trim(), team: 0, board: 0, color: 'w' };
-  gameState = state;
-  showWaitingRoom(state);
-});
+  hostConn = peer.connect('bughouse-' + code, { reliable: true });
 
-socket.on('room-joined', ({ code, state, you }) => {
-  myInfo = you;
-  gameState = state;
-  showWaitingRoom(state);
-});
+  hostConn.on('open', () => {
+    hostConn.send({ type: 'join', name });
+  });
 
-socket.on('player-joined', (state) => {
-  gameState = state;
-  updateWaitingRoom(state);
-});
+  hostConn.on('data', (data) => {
+    if (data.type === 'joined') {
+      myInfo = data.info;
+      updateLocalState(data.state);
+      showWaitingRoom();
+    } else if (data.type === 'state') {
+      updateLocalState(data.state);
+    } else if (data.type === 'game-over') {
+      showToast(data.result);
+    } else if (data.type === 'error') {
+      showToast(data.msg);
+    }
+  });
 
-socket.on('player-left', (state) => {
-  gameState = state;
+  hostConn.on('close', () => showToast('Disconnected from host'));
+  hostConn.on('error', () => showToast('Connection failed'));
+
+  setTimeout(() => {
+    if (!myInfo) showToast('Could not connect - check room code');
+  }, 5000);
+}
+
+// ==================== SHARED LOGIC ====================
+function updateLocalState(state) {
+  gameState = { ...gameState, ...state };
   if (gameState.started) {
-    renderGame();
+    showGame();
   } else {
     updateWaitingRoom(state);
   }
-});
+}
 
-socket.on('game-started', (state) => {
-  gameState = state;
-  initClientBoards(state);
+function sendMove(board, from, to, promotion) {
+  if (isHost) {
+    handleMove({ board, from, to, promotion }, 'host');
+  } else {
+    hostConn.send({ type: 'move', board, from, to, promotion });
+  }
+}
+
+function sendDrop(board, piece, square) {
+  if (isHost) {
+    handleDrop({ board, piece, square }, 'host');
+  } else {
+    hostConn.send({ type: 'drop', board, piece, square });
+  }
+}
+
+function startGame() {
+  if (!isHost) return;
+  if (gameState.players.length < 2) return showToast('Need at least 2 players');
+  gameState.started = true;
+  gameState.boards = [STARTING_FEN, STARTING_FEN];
+  gameState.reserves = { 0: { p: 0, n: 0, b: 0, r: 0, q: 0 }, 1: { p: 0, n: 0, b: 0, r: 0, q: 0 } };
+  broadcastState();
   showGame();
-});
+}
 
-socket.on('move-made', ({ board, move, fen, reserves, state }) => {
-  gameState = state;
-  initClientBoards(state);
-  renderGame();
-});
-
-socket.on('game-over', ({ board, result }) => {
-  document.getElementById('game-status').textContent = result;
-  showToast(result);
-});
-
-socket.on('error-msg', (msg) => {
-  showToast(msg);
-});
-
-function showWaitingRoom(state) {
-  lobby.classList.add('hidden');
-  waitingRoom.classList.remove('hidden');
-  document.getElementById('display-code').textContent = state.code;
-  updateWaitingRoom(state);
+// ==================== UI ====================
+function showWaitingRoom() {
+  document.getElementById('lobby').classList.add('hidden');
+  document.getElementById('waiting-room').classList.remove('hidden');
+  document.getElementById('display-code').textContent = roomCode;
+  updateWaitingRoom(getCleanState());
 }
 
 function updateWaitingRoom(state) {
@@ -116,17 +318,15 @@ function updateWaitingRoom(state) {
     if (seat.team === 0) team0.appendChild(div);
     else team1.appendChild(div);
   });
-}
 
-function initClientBoards(state) {
-  // We'll just store FENs for display
-  clientBoards = state.boards;
+  // Only host can start
+  document.getElementById('btn-start').style.display = isHost ? '' : 'none';
 }
 
 function showGame() {
-  waitingRoom.classList.add('hidden');
-  gameDiv.classList.remove('hidden');
-  document.getElementById('game-room-code').textContent = gameState.code;
+  document.getElementById('waiting-room').classList.add('hidden');
+  document.getElementById('game').classList.remove('hidden');
+  document.getElementById('game-room-code').textContent = roomCode;
   renderGame();
 }
 
@@ -168,7 +368,6 @@ function renderBoard(boardIdx) {
   const board = parseFEN(fen);
   const turn = getTurn(fen);
 
-  // Determine if we should flip the board
   const flip = myInfo && myInfo.board === boardIdx && myInfo.color === 'b';
 
   for (let r = 0; r < 8; r++) {
@@ -194,9 +393,17 @@ function renderBoard(boardIdx) {
         sq.classList.add(piece ? 'valid-capture' : 'valid-move');
       }
 
+      // Highlight for drop mode
+      if (selectedReserve && myInfo && myInfo.board === boardIdx && !board[row][col]) {
+        const rank = squareName[1];
+        if (!(selectedReserve.piece === 'p' && (rank === '1' || rank === '8'))) {
+          sq.classList.add('valid-move');
+        }
+      }
+
       const piece = board[row][col];
       if (piece) {
-        sq.textContent = PIECES[piece.color + piece.type];
+        sq.textContent = PIECES_UNICODE[piece.color + piece.type];
       }
 
       sq.addEventListener('click', () => onSquareClick(boardIdx, squareName, piece));
@@ -206,13 +413,17 @@ function renderBoard(boardIdx) {
 }
 
 function onSquareClick(boardIdx, square, piece) {
-  // If we have a reserve piece selected, try to drop it
+  // Drop reserve piece
   if (selectedReserve) {
     if (piece) {
       showToast('Square is occupied');
       return;
     }
-    socket.emit('drop-piece', { board: boardIdx, piece: selectedReserve.piece, square });
+    if (myInfo.board !== boardIdx) {
+      showToast('Not your board');
+      return;
+    }
+    sendDrop(boardIdx, selectedReserve.piece, square);
     selectedReserve = null;
     selectedSquare = null;
     validMoves = [];
@@ -220,10 +431,9 @@ function onSquareClick(boardIdx, square, piece) {
     return;
   }
 
-  // If we have a square selected, try to move
+  // Move to selected target
   if (selectedSquare && selectedSquare.board === boardIdx) {
     if (selectedSquare.square === square) {
-      // Deselect
       selectedSquare = null;
       validMoves = [];
       renderGame();
@@ -231,21 +441,20 @@ function onSquareClick(boardIdx, square, piece) {
     }
 
     if (validMoves.includes(square)) {
-      // Check for promotion
+      let promotion = undefined;
       const fromRank = selectedSquare.square[1];
-      const toRank = square[1];
       const fen = gameState.boards[boardIdx];
-      const board = parseFEN(fen);
+      const brd = parseFEN(fen);
       const fromFile = selectedSquare.square.charCodeAt(0) - 97;
       const fromRow = 8 - parseInt(fromRank);
-      const p = board[fromRow][fromFile];
+      const p = brd[fromRow][fromFile];
 
-      let promotion = undefined;
+      const toRank = square[1];
       if (p && p.type === 'p' && (toRank === '8' || toRank === '1')) {
         promotion = prompt('Promote to (q/r/b/n):', 'q') || 'q';
       }
 
-      socket.emit('move', { board: boardIdx, from: selectedSquare.square, to: square, promotion });
+      sendMove(boardIdx, selectedSquare.square, square, promotion);
       selectedSquare = null;
       validMoves = [];
       renderGame();
@@ -272,88 +481,13 @@ function onSquareClick(boardIdx, square, piece) {
 }
 
 function getValidMoves(boardIdx, fromSquare) {
-  // Simple approach: compute valid target squares client-side
   const fen = gameState.boards[boardIdx];
-  const board = parseFEN(fen);
-  const file = fromSquare.charCodeAt(0) - 97;
-  const rank = 8 - parseInt(fromSquare[1]);
-  const piece = board[rank][file];
-  if (!piece) return [];
-
-  // We'll use a basic approach - just highlight all squares and let server validate
-  // For better UX we compute pseudo-legal moves
-  const moves = [];
-  const { type, color } = piece;
-
-  const addIfValid = (r, c) => {
-    if (r < 0 || r > 7 || c < 0 || c > 7) return false;
-    const target = board[r][c];
-    if (target && target.color === color) return false;
-    moves.push(String.fromCharCode(97 + c) + (8 - r));
-    return !target; // can continue if empty
-  };
-
-  if (type === 'p') {
-    const dir = color === 'w' ? -1 : 1;
-    const startRank = color === 'w' ? 6 : 1;
-    // Forward
-    if (!board[rank + dir]?.[file]) {
-      moves.push(String.fromCharCode(97 + file) + (8 - (rank + dir)));
-      if (rank === startRank && !board[rank + 2 * dir]?.[file]) {
-        moves.push(String.fromCharCode(97 + file) + (8 - (rank + 2 * dir)));
-      }
-    }
-    // Captures
-    for (const dc of [-1, 1]) {
-      const nr = rank + dir, nc = file + dc;
-      if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
-        const t = board[nr][nc];
-        if (t && t.color !== color) {
-          moves.push(String.fromCharCode(97 + nc) + (8 - nr));
-        }
-        // En passant detection via FEN
-        const epSquare = fen.split(' ')[3];
-        const sq = String.fromCharCode(97 + nc) + (8 - nr);
-        if (epSquare === sq) moves.push(sq);
-      }
-    }
-  } else if (type === 'n') {
-    for (const [dr, dc] of [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]]) {
-      addIfValid(rank + dr, file + dc);
-    }
-  } else if (type === 'b') {
-    for (const [dr, dc] of [[-1,-1],[-1,1],[1,-1],[1,1]]) {
-      for (let i = 1; i < 8; i++) { if (!addIfValid(rank + dr*i, file + dc*i)) break; }
-    }
-  } else if (type === 'r') {
-    for (const [dr, dc] of [[-1,0],[1,0],[0,-1],[0,1]]) {
-      for (let i = 1; i < 8; i++) { if (!addIfValid(rank + dr*i, file + dc*i)) break; }
-    }
-  } else if (type === 'q') {
-    for (const [dr, dc] of [[-1,-1],[-1,1],[1,-1],[1,1],[-1,0],[1,0],[0,-1],[0,1]]) {
-      for (let i = 1; i < 8; i++) { if (!addIfValid(rank + dr*i, file + dc*i)) break; }
-    }
-  } else if (type === 'k') {
-    for (const [dr, dc] of [[-1,-1],[-1,0],[-1,1],[0,-1],[0,1],[1,-1],[1,0],[1,1]]) {
-      addIfValid(rank + dr, file + dc);
-    }
-    // Castling hints
-    if (color === 'w' && rank === 7 && file === 4) {
-      if (fen.includes('K') && !board[7][5] && !board[7][6]) moves.push('g1');
-      if (fen.includes('Q') && !board[7][3] && !board[7][2] && !board[7][1]) moves.push('c1');
-    }
-    if (color === 'b' && rank === 0 && file === 4) {
-      if (fen.includes('k') && !board[0][5] && !board[0][6]) moves.push('g8');
-      if (fen.includes('q') && !board[0][3] && !board[0][2] && !board[0][1]) moves.push('c8');
-    }
-  }
-
-  return moves;
+  const chess = new Chess(fen);
+  const moves = chess.moves({ square: fromSquare, verbose: true });
+  return moves.map(m => m.to);
 }
 
 function renderReserves() {
-  // Team 0 reserves shown on board 0 (bottom/white side) and board 1 (top/black side)
-  // Team 1 reserves shown on board 0 (top/black side) and board 1 (bottom/white side)
   renderReserveRow('reserves-team0-board0', 0, 'w');
   renderReserveRow('reserves-team1-board0', 1, 'b');
   renderReserveRow('reserves-team0-board1', 0, 'b');
@@ -366,57 +500,54 @@ function renderReserveRow(elementId, team, displayColor) {
   const reserves = gameState.reserves[team];
   const pieces = ['q', 'r', 'b', 'n', 'p'];
 
-  // Only show clickable if this is my team and my board
   const isMyReserve = myInfo && myInfo.team === team;
 
   pieces.forEach(piece => {
     if (reserves[piece] <= 0) return;
-    const div = document.createElement('div');
-    div.className = 'reserve-piece';
-    if (selectedReserve && selectedReserve.team === team && selectedReserve.piece === piece) {
-      div.classList.add('selected');
-    }
-    div.textContent = PIECES[displayColor + piece];
+    for (let i = 0; i < reserves[piece]; i++) {
+      const div = document.createElement('div');
+      div.className = 'reserve-piece';
+      if (selectedReserve && selectedReserve.team === team && selectedReserve.piece === piece) {
+        div.classList.add('selected');
+      }
+      div.textContent = PIECES_UNICODE[displayColor + piece];
 
-    if (reserves[piece] > 1) {
-      const count = document.createElement('span');
-      count.className = 'reserve-count';
-      count.textContent = reserves[piece];
-      div.appendChild(count);
-    }
+      if (isMyReserve) {
+        div.addEventListener('click', () => {
+          const turn = getTurn(gameState.boards[myInfo.board]);
+          if (turn !== myInfo.color) {
+            showToast('Not your turn');
+            return;
+          }
+          if (selectedReserve && selectedReserve.piece === piece) {
+            selectedReserve = null;
+          } else {
+            selectedReserve = { team, piece };
+          }
+          selectedSquare = null;
+          validMoves = [];
+          renderGame();
+        });
+      }
 
-    if (isMyReserve) {
-      div.addEventListener('click', () => {
-        const turn = getTurn(gameState.boards[myInfo.board]);
-        if (turn !== myInfo.color) {
-          showToast('Not your turn');
-          return;
-        }
-        selectedReserve = { team, piece };
-        selectedSquare = null;
-        validMoves = [];
-        renderGame();
-      });
+      container.appendChild(div);
     }
-
-    container.appendChild(div);
   });
 
   if (container.children.length === 0) {
-    container.innerHTML = '<span style="color:var(--text-dim);font-size:0.8rem;padding:4px;">No pieces</span>';
+    container.innerHTML = '<span style="color:var(--text-dim);font-size:0.8rem;padding:4px;">No reserves</span>';
   }
 }
 
 function updatePlayerTags() {
   const players = gameState.players;
-
   for (let b = 0; b < 2; b++) {
     for (const c of ['white', 'black']) {
       const el = document.getElementById(`board${b}-${c}`);
       const color = c === 'white' ? 'w' : 'b';
       const player = players.find(p => p.board === b && p.color === color);
       const turn = getTurn(gameState.boards[b]);
-      el.textContent = player ? player.name : '(empty)';
+      el.textContent = player ? player.name : '(waiting)';
       el.className = 'player-tag';
       if (player && turn === color) el.classList.add('active');
     }
@@ -431,9 +562,17 @@ function updateStatus() {
     el.textContent = 'Your turn!';
     el.style.color = 'var(--accent)';
   } else {
-    el.textContent = 'Waiting...';
+    el.textContent = 'Waiting for opponent...';
     el.style.color = 'var(--text-dim)';
   }
+}
+
+// ==================== UTILS ====================
+function generateCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 5; i++) code += chars[Math.floor(Math.random() * chars.length)];
+  return code;
 }
 
 function showToast(msg) {
@@ -444,7 +583,11 @@ function showToast(msg) {
   toast._timeout = setTimeout(() => toast.classList.add('hidden'), 3000);
 }
 
-// Enter key handling
+// ==================== EVENT LISTENERS ====================
+document.getElementById('btn-create').addEventListener('click', createRoom);
+document.getElementById('btn-join').addEventListener('click', joinRoom);
+document.getElementById('btn-start').addEventListener('click', startGame);
+
 document.getElementById('player-name').addEventListener('keypress', (e) => {
   if (e.key === 'Enter') document.getElementById('btn-create').click();
 });
