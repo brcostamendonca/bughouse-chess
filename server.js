@@ -2,13 +2,20 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const { Chess } = require('chess.js');
-const path = require('path');
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server);
+const io = new Server(server, {
+  cors: {
+    origin: '*',
+    methods: ['GET', 'POST']
+  }
+});
 
-app.use(express.static(path.join(__dirname, 'public')));
+// Health check
+app.get('/', (req, res) => {
+  res.json({ status: 'ok', rooms: rooms.size });
+});
 
 const rooms = new Map();
 
@@ -19,24 +26,7 @@ function generateRoomCode() {
   return code;
 }
 
-function createRoom(code) {
-  return {
-    code,
-    players: [], // [{id, name, team, board, color}]
-    boards: [new Chess(), new Chess()],
-    reserves: {
-      // team 0 = board0-white + board1-black, team 1 = board0-black + board1-white
-      0: { p: 0, n: 0, b: 0, r: 0, q: 0 },
-      1: { p: 0, n: 0, b: 0, r: 0, q: 0 }
-    },
-    started: false,
-    moves: [[], []]
-  };
-}
-
 function getTeam(board, color) {
-  // Team 0: board0-white, board1-black
-  // Team 1: board0-black, board1-white
   if (board === 0 && color === 'w') return 0;
   if (board === 1 && color === 'b') return 0;
   return 1;
@@ -45,12 +35,22 @@ function getTeam(board, color) {
 function getRoomState(room) {
   return {
     code: room.code,
-    players: room.players.map(p => ({ name: p.name, team: p.team, board: p.board, color: p.color })),
+    players: room.players.map(p => ({ id: p.id, name: p.name, team: p.team, board: p.board, color: p.color })),
     boards: [room.boards[0].fen(), room.boards[1].fen()],
     reserves: room.reserves,
-    started: room.started,
-    moves: room.moves
+    started: room.started
   };
+}
+
+function assignSeat(room) {
+  const seats = [
+    { board: 0, color: 'w', team: 0 },
+    { board: 1, color: 'b', team: 0 },
+    { board: 0, color: 'b', team: 1 },
+    { board: 1, color: 'w', team: 1 }
+  ];
+  const taken = room.players.map(p => `${p.board}-${p.color}`);
+  return seats.find(s => !taken.includes(`${s.board}-${s.color}`));
 }
 
 io.on('connection', (socket) => {
@@ -59,49 +59,79 @@ io.on('connection', (socket) => {
 
   socket.on('create-room', (name) => {
     const code = generateRoomCode();
-    const room = createRoom(code);
+    const room = {
+      code,
+      players: [],
+      boards: [new Chess(), new Chess()],
+      reserves: { 0: { p: 0, n: 0, b: 0, r: 0, q: 0 }, 1: { p: 0, n: 0, b: 0, r: 0, q: 0 } },
+      started: false,
+      host: socket.id
+    };
     rooms.set(code, room);
     currentRoom = code;
     playerInfo = { id: socket.id, name, team: 0, board: 0, color: 'w' };
     room.players.push(playerInfo);
     socket.join(code);
-    socket.emit('room-created', { code, state: getRoomState(room) });
+    socket.emit('room-created', { code, state: getRoomState(room), you: playerInfo });
   });
 
   socket.on('join-room', ({ code, name }) => {
-    code = code.toUpperCase();
+    code = (code || '').toUpperCase().trim();
     const room = rooms.get(code);
     if (!room) return socket.emit('error-msg', 'Room not found');
     if (room.players.length >= 4) return socket.emit('error-msg', 'Room is full');
     if (room.started) return socket.emit('error-msg', 'Game already in progress');
 
-    // Auto-assign seat
-    const taken = room.players.map(p => `${p.board}-${p.color}`);
-    const seats = [
-      { board: 0, color: 'w', team: 0 },
-      { board: 1, color: 'b', team: 0 },
-      { board: 0, color: 'b', team: 1 },
-      { board: 1, color: 'w', team: 1 }
-    ];
-    const available = seats.find(s => !taken.includes(`${s.board}-${s.color}`));
-    if (!available) return socket.emit('error-msg', 'No seats available');
+    const seat = assignSeat(room);
+    if (!seat) return socket.emit('error-msg', 'No seats available');
 
     currentRoom = code;
-    playerInfo = { id: socket.id, name, ...available };
+    playerInfo = { id: socket.id, name, ...seat };
     room.players.push(playerInfo);
     socket.join(code);
     socket.emit('room-joined', { code, state: getRoomState(room), you: playerInfo });
-    io.to(code).emit('player-joined', getRoomState(room));
+    io.to(code).emit('state-update', getRoomState(room));
+  });
+
+  socket.on('swap-seat', ({ targetBoard, targetColor }) => {
+    if (!currentRoom || !playerInfo) return;
+    const room = rooms.get(currentRoom);
+    if (!room || room.started) return;
+
+    const targetTeam = getTeam(targetBoard, targetColor);
+    const occupant = room.players.find(p => p.board === targetBoard && p.color === targetColor);
+
+    if (occupant) {
+      // Swap with occupant
+      const oldBoard = playerInfo.board, oldColor = playerInfo.color, oldTeam = playerInfo.team;
+      playerInfo.board = targetBoard;
+      playerInfo.color = targetColor;
+      playerInfo.team = targetTeam;
+      occupant.board = oldBoard;
+      occupant.color = oldColor;
+      occupant.team = oldTeam;
+      // Notify the occupant of their new seat
+      io.to(occupant.id).emit('seat-updated', { board: occupant.board, color: occupant.color, team: occupant.team });
+    } else {
+      // Move to empty seat
+      playerInfo.board = targetBoard;
+      playerInfo.color = targetColor;
+      playerInfo.team = targetTeam;
+    }
+
+    socket.emit('seat-updated', { board: playerInfo.board, color: playerInfo.color, team: playerInfo.team });
+    io.to(currentRoom).emit('state-update', getRoomState(room));
   });
 
   socket.on('start-game', () => {
     if (!currentRoom) return;
     const room = rooms.get(currentRoom);
-    if (!room || room.players.length < 2) return socket.emit('error-msg', 'Need at least 2 players');
+    if (!room) return;
+    if (socket.id !== room.host) return socket.emit('error-msg', 'Only the host can start');
+    if (room.players.length < 2) return socket.emit('error-msg', 'Need at least 2 players');
     room.started = true;
     room.boards = [new Chess(), new Chess()];
     room.reserves = { 0: { p: 0, n: 0, b: 0, r: 0, q: 0 }, 1: { p: 0, n: 0, b: 0, r: 0, q: 0 } };
-    room.moves = [[], []];
     io.to(currentRoom).emit('game-started', getRoomState(room));
   });
 
@@ -114,37 +144,26 @@ io.on('connection', (socket) => {
     if (chess.turn() !== playerInfo.color) return socket.emit('error-msg', 'Not your turn');
     if (playerInfo.board !== board) return socket.emit('error-msg', 'Not your board');
 
-    // Check if this is a capture
-    const targetSquare = chess.get(to);
     const move = chess.move({ from, to, promotion: promotion || 'q' });
     if (!move) return socket.emit('error-msg', 'Invalid move');
 
-    // If capture, add piece to partner's reserves
     if (move.captured) {
       const team = getTeam(board, playerInfo.color);
-      // Captured piece goes to the capturing team's reserve
-      const piece = move.captured === 'p' ? 'p' : move.captured;
-      room.reserves[team][piece]++;
+      room.reserves[team][move.captured]++;
     }
 
-    room.moves[board].push(move.san);
-    io.to(currentRoom).emit('move-made', {
-      board,
-      move: move.san,
-      fen: chess.fen(),
-      reserves: room.reserves,
-      state: getRoomState(room)
-    });
+    io.to(currentRoom).emit('state-update', getRoomState(room));
 
-    // Check for game over
-    if (chess.isGameOver()) {
-      let result = 'draw';
-      if (chess.isCheckmate()) {
+    if (chess.game_over()) {
+      let result = 'Draw!';
+      if (chess.in_checkmate()) {
         const winningColor = chess.turn() === 'w' ? 'b' : 'w';
         const winningTeam = getTeam(board, winningColor);
-        result = `Team ${winningTeam + 1} wins!`;
+        result = `Team ${winningTeam + 1} wins by checkmate!`;
+      } else if (chess.in_stalemate()) {
+        result = 'Stalemate - Draw!';
       }
-      io.to(currentRoom).emit('game-over', { board, result });
+      io.to(currentRoom).emit('game-over', { result });
     }
   });
 
@@ -162,37 +181,21 @@ io.on('connection', (socket) => {
       return socket.emit('error-msg', 'No such piece in reserve');
     }
 
-    // Validate drop: can't drop on occupied square
     if (chess.get(square)) return socket.emit('error-msg', 'Square is occupied');
-    // Can't drop pawns on 1st or 8th rank
     const rank = square[1];
     if (piece === 'p' && (rank === '1' || rank === '8')) {
       return socket.emit('error-msg', 'Cannot drop pawn on first or last rank');
     }
 
-    // Perform the drop by modifying FEN
-    const color = playerInfo.color;
-    chess.put({ type: piece, color }, square);
-
-    // Swap turn manually since put() doesn't change turn
+    chess.put({ type: piece, color: playerInfo.color }, square);
     const fen = chess.fen();
     const parts = fen.split(' ');
     parts[1] = parts[1] === 'w' ? 'b' : 'w';
-    // Reset en passant and increment move
     parts[3] = '-';
     chess.load(parts.join(' '));
 
     room.reserves[team][piece]--;
-    const san = piece.toUpperCase() + '@' + square;
-    room.moves[board].push(san);
-
-    io.to(currentRoom).emit('move-made', {
-      board,
-      move: san,
-      fen: chess.fen(),
-      reserves: room.reserves,
-      state: getRoomState(room)
-    });
+    io.to(currentRoom).emit('state-update', getRoomState(room));
   });
 
   socket.on('disconnect', () => {
@@ -203,12 +206,13 @@ io.on('connection', (socket) => {
     if (room.players.length === 0) {
       rooms.delete(currentRoom);
     } else {
-      io.to(currentRoom).emit('player-left', getRoomState(room));
+      io.to(currentRoom).emit('state-update', getRoomState(room));
+      io.to(currentRoom).emit('player-left', playerInfo?.name || 'A player');
     }
   });
 });
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log(`Bughouse Chess running on port ${PORT}`);
+  console.log(`Bughouse Chess server running on port ${PORT}`);
 });
